@@ -1,0 +1,51 @@
+﻿# Environment files
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# Dependencies and generated frontend files
+**/node_modules/
+**/dist/
+**/build/
+
+# Python
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/venv/
+**/.venv/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# TypeScript
+**/*.tsbuildinfo
+
+# Secrets and backups
+/secrets/
+/backups/
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+*.dump
+*.bak
+*.backup
+
+# Local database files
+*.db
+*.sqlite
+*.sqlite3
+
+# Git metadata
+.git/
+
+# Editor and operating system files
+.idea/
+.DS_Store
+Thumbs.db

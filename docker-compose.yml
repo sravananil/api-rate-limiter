@@ -1,0 +1,350 @@
+x-backend-environment: &backend_environment
+  APP_ENV: production
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: 5432
+  POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+  REDIS_HOST: redis
+  REDIS_PORT: 6379
+  REDIS_DB: 0
+  REDIS_PASSWORD_FILE: /run/secrets/redis_password
+  REDIS_FAIL_MODE: closed
+  ADMIN_RESET_TOKEN_FILE: /run/secrets/admin_reset_token
+  PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080}
+  TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.30.0.10/32}
+
+services:
+  postgres:
+    image: postgres@sha256:5f667e716d3899b935aa34bea216fafc64aab6aa26636dae2db76881b526e614
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?Set the PostgreSQL bootstrap user in .env}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_admin_password
+      POSTGRES_MIGRATION_USER: ${POSTGRES_MIGRATION_USER:?Set POSTGRES_MIGRATION_USER in .env}
+      POSTGRES_TEST_DB: ${POSTGRES_TEST_DB:-rate_limiter_test}
+    secrets:
+      - postgres_admin_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - private
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.50"
+          memory: 1024M
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  redis:
+    image: redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    user: "999:1000"
+    command:
+      - sh
+      - -ec
+      - |
+        password="$$(cat /run/secrets/redis_password)"
+        umask 077
+        printf 'appendonly yes\nappendfsync everysec\nrequirepass %s\n' "$$password" > /tmp/redis.conf
+        unset password
+        exec redis-server /tmp/redis.conf
+    secrets:
+      - redis_password
+    volumes:
+      - redis_data:/data
+    networks:
+      - private
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - REDISCLI_AUTH="$$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning ping | grep -q PONG
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 256M
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  db-roles:
+    image: postgres@sha256:5f667e716d3899b935aa34bea216fafc64aab6aa26636dae2db76881b526e614
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?Set the PostgreSQL bootstrap user in .env}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:?Set POSTGRES_APP_USER in .env}
+      POSTGRES_MIGRATION_USER: ${POSTGRES_MIGRATION_USER:?Set POSTGRES_MIGRATION_USER in .env}
+    secrets:
+      - postgres_admin_password
+      - postgres_app_password
+      - postgres_migration_password
+    volumes:
+      - ./backend/sql:/scripts:ro
+    command:
+      - sh
+      - -ec
+      - |
+        test "$$POSTGRES_USER" != "$$POSTGRES_APP_USER"
+        test "$$POSTGRES_USER" != "$$POSTGRES_MIGRATION_USER"
+        test "$$POSTGRES_APP_USER" != "$$POSTGRES_MIGRATION_USER"
+        export PGPASSWORD="$$(cat /run/secrets/postgres_admin_password)"
+        export POSTGRES_APP_PASSWORD="$$(cat /run/secrets/postgres_app_password)"
+        export POSTGRES_MIGRATION_PASSWORD="$$(cat /run/secrets/postgres_migration_password)"
+        psql -h "$$POSTGRES_HOST" -U "$$POSTGRES_USER" -d postgres \
+          -v app_user="$$POSTGRES_APP_USER" \
+          -v migration_user="$$POSTGRES_MIGRATION_USER" \
+          -v database_name="$$POSTGRES_DB" \
+          -f /scripts/bootstrap_roles.sql
+        psql -h "$$POSTGRES_HOST" -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" \
+          -v app_user="$$POSTGRES_APP_USER" \
+          -v migration_user="$$POSTGRES_MIGRATION_USER" \
+          -v database_name="$$POSTGRES_DB" \
+          -f /scripts/grant_runtime.sql
+        unset PGPASSWORD POSTGRES_APP_PASSWORD POSTGRES_MIGRATION_PASSWORD
+    networks:
+      - private
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      <<: *backend_environment
+      POSTGRES_USER: ${POSTGRES_MIGRATION_USER:?Set POSTGRES_MIGRATION_USER in .env}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_migration_password
+    secrets:
+      - postgres_migration_password
+      - redis_password
+      - admin_reset_token
+    command: ["sh", "-c", "alembic upgrade head && python -m app.core.seed_tiers"]
+    networks:
+      - private
+    depends_on:
+      postgres:
+        condition: service_healthy
+      db-roles:
+        condition: service_completed_successfully
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 384M
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      <<: *backend_environment
+      POSTGRES_USER: ${POSTGRES_APP_USER:?Set POSTGRES_APP_USER in .env}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_app_password
+    secrets:
+      - postgres_app_password
+      - redis_password
+      - admin_reset_token
+    expose:
+      - "8000"
+    networks:
+      - private
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      db-roles:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "healthcheck.py"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    init: true
+    deploy:
+      resources:
+        limits:
+          cpus: "2.00"
+          memory: 768M
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  backend-tests:
+    profiles: ["test"]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: test
+    environment:
+      <<: *backend_environment
+      APP_ENV: development
+      POSTGRES_DB: ${POSTGRES_TEST_DB:-rate_limiter_test}
+      POSTGRES_USER: ${POSTGRES_MIGRATION_USER:?Set POSTGRES_MIGRATION_USER in .env}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_migration_password
+      ADMIN_RESET_TOKEN_FILE: ""
+      REDIS_DB: 15
+      REDIS_TEST_DB: 15
+    secrets:
+      - postgres_migration_password
+      - redis_password
+    networks:
+      - private
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      db-roles:
+        condition: service_completed_successfully
+    restart: "no"
+    healthcheck:
+      disable: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+    command:
+      - sh
+      - -c
+      - alembic upgrade head && python -m app.core.seed_tiers && pytest -q -p no:cacheprovider
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ""
+    ports:
+      - "${FRONTEND_BIND_ADDRESS:-127.0.0.1}:${FRONTEND_PORT:-8080}:8080"
+    networks:
+      private:
+        ipv4_address: 172.30.0.10
+      edge: {}
+    depends_on:
+      backend:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/nginx-health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+      - /var/cache/nginx:size=16m,mode=1777
+      - /var/run:size=1m,mode=755
+    init: true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  private:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  edge:
+    driver: bridge
+
+secrets:
+  postgres_admin_password:
+    file: ${POSTGRES_ADMIN_PASSWORD_FILE:-./secrets/postgres_admin_password.txt}
+  postgres_app_password:
+    file: ${POSTGRES_APP_PASSWORD_FILE:-./secrets/postgres_app_password.txt}
+  postgres_migration_password:
+    file: ${POSTGRES_MIGRATION_PASSWORD_FILE:-./secrets/postgres_migration_password.txt}
+  redis_password:
+    file: ${REDIS_PASSWORD_FILE:-./secrets/redis_password.txt}
+  admin_reset_token:
+    file: ${ADMIN_RESET_TOKEN_FILE:-./secrets/admin_reset_token.txt}
+
+volumes:
+  postgres_data:
+  redis_data:
